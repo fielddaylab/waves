@@ -1,0 +1,168 @@
+// Runtime smoke test for the OGD 1.0 logger port.
+//
+//   node test/ogdlog.smoke.js        (run `make bundle` first)
+//
+// Loads the real built bundle (src/utils/ogdlog.bundle.js) with a minimal
+// browser stub, logs Waves's real events exactly as the game does, and asserts
+// the request the logger would send. No network call is made: XMLHttpRequest.send
+// is intercepted, so this does not depend on the logging server being reachable.
+//
+// The endpoint and schema version are NOT overridden by this port, so this test
+// asserts the package's own shipped defaults, read from the package rather than
+// hardcoded here. If upstream repoints the default, this test follows it.
+const fs = require("fs");
+const vm = require("vm");
+const path = require("path");
+
+const sent = [];
+
+class FakeXHR {
+    constructor() { this.readyState = 0; this.status = 0; this.responseText = ""; }
+    open(method, url) { this.method = method; this.url = url; }
+    setRequestHeader(k, v) { this.headers = Object.assign(this.headers || {}, { [k]: v }); }
+    send(body) { sent.push({ method: this.method, url: this.url, headers: this.headers, body }); }
+}
+FakeXHR.DONE = 4;
+
+const sandboxBase = {
+    console, setTimeout, clearTimeout,
+    XMLHttpRequest: FakeXHR,
+    TextEncoder,
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    performance: { now: () => 1234.5 },
+    navigator: { userAgent: "node-smoke-test" },
+    Date, Math, JSON, encodeURIComponent, URLSearchParams,
+};
+
+const bundle = path.join(__dirname, "..", "src", "utils", "ogdlog.bundle.js");
+if (!fs.existsSync(bundle)) {
+    console.error("missing " + bundle + " -- run `make bundle` first");
+    process.exit(1);
+}
+
+const sandbox = Object.assign({}, sandboxBase, {
+    location: { search: "", replace: () => {} },
+    document: { cookie: "" },
+});
+sandbox.window = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(bundle, "utf8"), sandbox);
+
+const { OGDLogger, OGDEvents, WavesEvents, slog } = sandbox;
+
+// The shipped defaults this port inherits, read out of the package's own
+// LogConsts.js. Parsed as text rather than require()d: the package is ESM with
+// extensionless internal imports, so Node cannot load that file directly.
+const constsSrc = fs.readFileSync(
+    path.join(__dirname, "..", "node_modules", "opengamedata-log-js", "src", "LogConsts.js"), "utf8");
+const endpointMatch = constsSrc.match(/export const OGDLogEndpoint\s*=\s*"([^"]+)"/);
+if (!endpointMatch) throw new Error("could not read the default endpoint from the package's LogConsts.js");
+const DEFAULT_ENDPOINT = endpointMatch[1];
+const DEFAULT_SCHEMA = (constsSrc.match(/V1_0\s*:\s*"([^"]+)"/) || [])[1];
+if (!DEFAULT_SCHEMA) throw new Error("could not read the default schema version from the package");
+
+let failures = 0;
+function check(cond, label) {
+    if (cond) { console.log("  ok   " + label); }
+    else { console.log("  FAIL " + label); failures++; }
+}
+
+check(!!OGDLogger, "bundle exposes window.OGDLogger");
+check(!!OGDEvents, "bundle exposes window.OGDEvents");
+check(!!WavesEvents, "bundle exposes window.WavesEvents");
+check(typeof slog === "function", "bundle exposes the drop-in window.slog constructor");
+
+check(Object.values(WavesEvents).every(e => typeof e.id === "number"),
+      "every mapped event carries a numeric event_id (no undefined OGDEvents path)");
+
+// --- player_id study behaviour (game behaviour, not logging) ---
+// A valid id must match /^([a-zA-Z][0-9]{3})$/; anything else redirects the
+// browser to the study page. Re-run the constructor in a fresh sandbox for each
+// case so module-level state in the package cannot leak between them.
+function runWithSearch(search) {
+    const redirects = [];
+    const box = Object.assign({}, sandboxBase, {
+        location: { search, replace: (u) => redirects.push(u) },
+        document: { cookie: "" },
+    });
+    box.window = box; box.globalThis = box;
+    vm.createContext(box);
+    vm.runInContext(fs.readFileSync(bundle, "utf8"), box);
+    const lg = new box.slog("WAVES", 4);
+    return { redirects, userId: lg.player_id };
+}
+
+const good = runWithSearch("?player_id=a123");
+check(good.redirects.length === 0, "valid player_id (a123) does not redirect");
+check(good.userId === "a123", "valid player_id is kept and passed to the logger");
+
+const bad = runWithSearch("?player_id=nope");
+check(bad.redirects.length === 1 &&
+      bad.redirects[0] === "https://fielddaylab.wisc.edu/studies/waves",
+      "invalid player_id redirects to the study page (preserved game behaviour)");
+check(bad.userId === null, "invalid player_id is cleared");
+
+const none = runWithSearch("");
+check(none.redirects.length === 0, "absent player_id does not redirect");
+
+// exactly how src/game.js constructs it: new slog("WAVES", 4)
+const mySlog = new slog("WAVES", 4);
+check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
+      "schema version is the package default (" + DEFAULT_SCHEMA + "), not overridden");
+
+// The real call sites, with their real payload shapes.
+mySlog.log({ level: 2, event: "BEGIN", event_data_complex: JSON.stringify({ 0: true }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 1,
+    event_data_complex: JSON.stringify({ event_custom: "SLIDER_MOVE_RELEASE", amplitude_left: 3, wavelength_left: 7 }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 2,
+    event_data_complex: JSON.stringify({ event_custom: "ARROW_MOVE_RELEASE", offset_left: 1.5 }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 3,
+    event_data_complex: JSON.stringify({ event_custom: "QUESTION_ANSWER", question: 1, answer: "c" }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 5,
+    event_data_complex: JSON.stringify({ event_custom: "MENU_BUTTON" }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 6,
+    event_data_complex: JSON.stringify({ event_custom: "SKIP_BUTTON" }) });
+mySlog.log({ level: 2, event: "CUSTOM", event_custom: 7,
+    event_data_complex: JSON.stringify({ event_custom: "DISMISS_MENU_BUTTON" }) });
+mySlog.log({ level: 2, event: "CUSTOM",
+    event_data_complex: JSON.stringify({ event_custom: "RESET_BTN_PRESS", amplitude_left: 1 }) });
+mySlog.log({ level: 2, event: "SUCCEED", event_data_complex: JSON.stringify({ event_custom: "SUCCEED" }) });
+mySlog.log({ level: 2, event: "FAIL", event_data_complex: JSON.stringify({ event_custom: "FAIL" }) });
+mySlog.log({ level: 2, event: "COMPLETE", event_data_complex: JSON.stringify({ event_custom: "COMPLETE", amplitude_left: 2 }) });
+mySlog.flush();
+
+check(sent.length === 1, "logger produced exactly one batched request");
+const req = sent[0];
+const params = new URLSearchParams(req.body);
+const events = JSON.parse(Buffer.from(params.get("data"), "base64").toString("utf8"));
+const url = new URL(req.url);
+
+check(req.method === "POST", "POSTs");
+check(url.searchParams.get("game_id") === "WAVES", "game_id=WAVES");
+check(params.get("log_version") === "1", "log_version sent as a session form field");
+check(params.get("session_id") && params.get("session_id").length === 17, "17-digit session_id");
+check(JSON.stringify(events.map(e => e.event_name)) ===
+      JSON.stringify(["BEGIN","SLIDER_MOVE_RELEASE","ARROW_MOVE_RELEASE","QUESTION_ANSWER","MENU_BUTTON","SKIP_BUTTON","DISMISS_MENU_BUTTON","RESET_BTN_PRESS","SUCCEED","FAIL","COMPLETE"]),
+      "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
+check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
+check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
+check(events.every(e => "game_segment" in e), "game_segment carries the level");
+check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
+
+// The package serialises event_data to a JSON string on the wire, so parse it
+// back before inspecting the payload.
+const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data into game_segment");
+check(JSON.parse(dataOf(events[1]).event_data_complex).amplitude_left === 3,
+      "original event_data_complex payload preserved verbatim");
+check(events.length === 11, "all eleven events in the batch");
+check(events[8].event_id === events[9].event_id,
+      "SUCCEED and FAIL share SubmitResponse but keep distinct names");
+
+// Endpoint must be whatever the module ships with -- this port sets no override.
+check(url.origin + url.pathname === DEFAULT_ENDPOINT,
+      "endpoint is the package default (" + DEFAULT_ENDPOINT + "), not overridden by the game");
+
+console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
+process.exit(failures === 0 ? 0 : 1);
