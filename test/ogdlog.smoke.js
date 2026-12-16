@@ -41,7 +41,9 @@ if (!fs.existsSync(bundle)) {
 }
 
 const sandbox = Object.assign({}, sandboxBase, {
-    location: { search: "", replace: () => {} },
+    // A valid study player_id, so the batch asserted below is the one a real
+    // study participant produces: player_id and player_history both populated.
+    location: { search: "?player_id=a123", replace: () => {} },
     document: { cookie: "" },
 });
 sandbox.window = sandbox;
@@ -114,7 +116,8 @@ check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
 // The real call sites, with their real payload shapes.
 mySlog.log({ level: 2, event: "BEGIN", event_data_complex: JSON.stringify({ 0: true }) });
 mySlog.log({ level: 2, event: "CUSTOM", event_custom: 1,
-    event_data_complex: JSON.stringify({ event_custom: "SLIDER_MOVE_RELEASE", amplitude_left: 3, wavelength_left: 7 }) });
+    event_data_complex: JSON.stringify({ event_custom: "SLIDER_MOVE_RELEASE", amplitude_left: 3, wavelength_left: 7,
+        begin_closeness: 418, end_closeness: 382 }) });
 mySlog.log({ level: 2, event: "CUSTOM", event_custom: 2,
     event_data_complex: JSON.stringify({ event_custom: "ARROW_MOVE_RELEASE", offset_left: 1.5 }) });
 mySlog.log({ level: 2, event: "CUSTOM", event_custom: 3,
@@ -157,8 +160,82 @@ check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data
 check(JSON.parse(dataOf(events[1]).event_data_complex).amplitude_left === 3,
       "original event_data_complex payload preserved verbatim");
 check(events.length === 11, "all eleven events in the batch");
-check(events[8].event_id === events[9].event_id,
-      "SUCCEED and FAIL share SubmitResponse but keep distinct names");
+// OGD 1.0 remap: SUCCEED and FAIL no longer collapse onto SubmitResponse.
+// They are fired by the tick loop when the validator toggles -- system feedback
+// on whether the waveform matches, not a player submission -- so they now carry
+// the distinct positive/negative feedback codes the 1.0 standard provides.
+check(events[8].event_id !== events[9].event_id,
+      "SUCCEED and FAIL now carry DISTINCT event_ids (1.0 feedback verbs)");
+check(events[8].event_id === OGDEvents.NarrativeCommunication.PositiveFeedback.StartPositiveFeedback,
+      "SUCCEED maps to StartPositiveFeedback");
+check(events[9].event_id === OGDEvents.NarrativeCommunication.NegativeFeedback.StartNegativeFeedback,
+      "FAIL maps to StartNegativeFeedback");
+check(events[8].event_name === "SUCCEED" && events[9].event_name === "FAIL",
+      "SUCCEED/FAIL event NAMES are unchanged, so downstream queries still match");
+// COMPLETE is the player's actual submission (the ready button), and stays on
+// the segment-end code rather than moving to a feedback verb.
+check(events[10].event_id === OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel,
+      "COMPLETE (the ready button) stays on EndSegmentLevel");
+
+// --- OGD 1.0 enrichment -----------------------------------------------------
+const stateOf = (e) => typeof e.game_state === "string" ? JSON.parse(e.game_state) : (e.game_state || {});
+
+check(events.every(e => "game_state" in e), "every event carries game_state");
+check(events.every(e => {
+    const s = stateOf(e);
+    return ("cls" in s) && typeof s.done === "number";
+}), "game_state is exactly the two scalars {cls, done}");
+check(events.every(e => Object.keys(stateOf(e)).length === 2),
+      "game_state carries no extra fields (bloat guard)");
+
+// game_state describes the instant BEFORE the event: the first event of a level
+// has no closeness reading yet.
+check(stateOf(events[0]).cls === null && stateOf(events[0]).done === 0,
+      "game_state on BEGIN is the pre-event state (no reading yet)");
+// SLIDER_MOVE_RELEASE carries end_closeness, so the NEXT event's pre-event
+// state must show it.
+const sliderCloseness = JSON.parse(dataOf(events[1]).event_data_complex).end_closeness;
+check(typeof sliderCloseness === "number" && stateOf(events[2]).cls === sliderCloseness,
+      "game_state.cls on the next event is the closeness the slider drag ended at");
+// SUCCEED sets done=1, so the event after it sees a matched waveform.
+check(stateOf(events[9]).done === 1,
+      "game_state.done is 1 after SUCCEED (pre-event state of the following event)");
+
+// player_history rides as a once-per-POST session form field, not per event.
+check(params.get("player_history") !== null,
+      "player_history is sent as a session form field");
+const hist = JSON.parse(params.get("player_history"));
+check(typeof hist.lv === "number" && typeof hist.sc === "number" &&
+      Object.keys(hist).length === 2,
+      "player_history is exactly the two counters {lv, sc}");
+
+// player_id: the game's existing URL param feeds the v1.0 schema element
+// directly rather than being duplicated.
+check(params.get("player_id") === "a123",
+      "the game's player_id URL param feeds the v1.0 player_id element");
+check(events.every(e => !("player_id" in stateOf(e))),
+      "player_id is NOT duplicated into game_state");
+check(events.every(e => !("player_id" in dataOf(e))),
+      "player_id is NOT duplicated into event_data");
+
+// game_configuration was measured and deliberately dropped: Waves' levels are
+// content, not a developer-set parameter set.
+check(params.get("game_configuration") === null,
+      "game_configuration is not sent (measured at +2.67% for an empty object)");
+
+// The README documents an event_id per event. Assert the documented codes match
+// the bundle, so the table cannot silently drift from the standard.
+const README_IDS = {
+    BEGIN: 3100, COMPLETE: 3101, SUCCEED: 2310, FAIL: 2410,
+    SLIDER_MOVE_RELEASE: 4603, ARROW_MOVE_RELEASE: 4603, QUESTION_ANSWER: 2118,
+    MENU_BUTTON: 1200, SKIP_BUTTON: 2214, DISMISS_MENU_BUTTON: 1201,
+    RESET_BTN_PRESS: 4001,
+};
+check(Object.entries(README_IDS).every(([n, id]) => WavesEvents[n] && WavesEvents[n].id === id),
+      "every event_id matches the code documented in README.md");
+check(events.every(e => README_IDS[e.event_name] === e.event_id),
+      "the event_ids on the wire match the README table");
+// ----------------------------------------------------------------------------
 
 // Endpoint must be whatever the module ships with -- this port sets no override.
 check(url.origin + url.pathname === DEFAULT_ENDPOINT,

@@ -34,14 +34,23 @@ const WavesEvents = Object.freeze({
         id: OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel,
         name: "COMPLETE"
     },
-    // event:"SUCCEED" - the player's waveform matched the goal
+    // event:"SUCCEED" - the player's waveform now matches the goal
+    //
+    // OGD 1.0 remap. Under the old standard both SUCCEED and FAIL were forced
+    // onto SubmitResponse, because there was no distinct success/failure verb.
+    // 1.0 has one, and these two events are not submissions at all: they are
+    // fired from the tick loop in gameplayScene.js when `global_lvl_complete`
+    // TOGGLES -- the system reporting that the waveform does (or no longer
+    // does) match the goal, with no player commit involved. The player's actual
+    // submission is the ready button, which logs COMPLETE.
+    // Names are unchanged so downstream queries keep matching; only the id moved.
     SUCCEED: {
-        id: OGDEvents.PlayerAction.UniversalPlayerActions.SubmitResponse,
+        id: OGDEvents.NarrativeCommunication.PositiveFeedback.StartPositiveFeedback,
         name: "SUCCEED"
     },
-    // event:"FAIL" - the player's waveform did not match
+    // event:"FAIL" - the waveform stopped matching
     FAIL: {
-        id: OGDEvents.PlayerAction.UniversalPlayerActions.SubmitResponse,
+        id: OGDEvents.NarrativeCommunication.NegativeFeedback.StartNegativeFeedback,
         name: "FAIL"
     },
     // event_custom:1 - player releases an amplitude/wavelength slider
@@ -109,11 +118,37 @@ function slog(app_id, app_version) {
     self.logger = new OGDLogger(String(app_id), String(app_version), LOG_VERSION);
     self.events = WavesEvents;
 
+    // --- OGD 1.0 enrichment: game_state and player_history -------------------
+    // Both are derived from the payloads the game ALREADY sends, so no call site
+    // in gameplayScene.js changes. Kept to small scalars on purpose: game_state
+    // is paid on every event, and in a browser each player action flushes its
+    // own POST, so the session fields are paid per event in practice too.
+    //
+    // game_state answers "how close was the player to the goal just before this
+    // event". Waves' whole interaction is closing the gap between two waveforms,
+    // and `closeness` (the validator delta) is the number that measures it --
+    // but the slider/arrow/reset payloads are the only ones that carry it. A
+    // menu press, a question answer or a skip currently says nothing about how
+    // close the player was when they did it. Two scalars, short keys, no nesting:
+    //   cls  = validator delta, lower is closer to the goal waveform
+    //   done = 1 while the waveform currently matches the goal, else 0
+    self.state = { cls: null, done: 0 };
+
+    // player_history is cumulative progress not visible in a single session:
+    //   lv = levels completed, sc = SUCCEED events seen (goal matches reached)
+    self.history = { lv: 0, sc: 0 };
+
     // simplelog appended &player_id=... to the request URL; the package carries
-    // the same value as the OGD user id.
-    if (self.player_id) {
-        self.logger.setUserId(self.player_id);
-    }
+    // the same value as the OGD user id. NOTE: the game's existing player_id URL
+    // param IS the v1.0 `player_id` schema element -- it is fed straight through
+    // via setUserId() rather than being duplicated into game_state.
+    // setUserId's second argument becomes the `player_history` form field, and
+    // it is sent whether or not a player_id is present.
+    self.pushHistory = function () {
+        self.logger.setUserId(self.player_id, self.history);
+    };
+    self.pushHistory();
+    // ------------------------------------------------------------------------
 
     // Resolves a legacy log_data object to one of WavesEvents. The simplelog era
     // encoded a custom event as event:"CUSTOM" plus a numeric event_custom, with
@@ -153,7 +188,28 @@ function slog(app_id, app_version) {
             event_data[k] = data[k];
         }
 
+        // --- enrichment: read state out of the payload already in flight ------
+        // game_state must describe the instant BEFORE the event, so it is
+        // attached first and only then advanced. Nothing new is computed by the
+        // game; `closeness` is already inside event_data_complex.
+        self.logger.setGameState(self.state);
         self.logger.logEvent(evt.id, evt.name, event_data);
+
+        let payload = null;
+        if (typeof data.event_data_complex === "string") {
+            try { payload = JSON.parse(data.event_data_complex); } catch (e) { payload = null; }
+        } else if (data.event_data_complex && typeof data.event_data_complex === "object") {
+            payload = data.event_data_complex;
+        }
+        if (payload) {
+            if (typeof payload.closeness === "number") self.state.cls = payload.closeness;
+            else if (typeof payload.end_closeness === "number") self.state.cls = payload.end_closeness;
+        }
+        if (evt.name === "SUCCEED") { self.state.done = 1; self.history.sc++; self.pushHistory(); }
+        if (evt.name === "FAIL") { self.state.done = 0; }
+        if (evt.name === "COMPLETE") { self.history.lv++; self.pushHistory(); }
+        if (evt.name === "BEGIN") { self.state.done = 0; self.state.cls = null; }
+        // ---------------------------------------------------------------------
     };
 
     self.flush = function () {
