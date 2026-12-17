@@ -145,20 +145,111 @@ check(params.get("session_id") && params.get("session_id").length === 17, "17-di
 check(JSON.stringify(events.map(e => e.event_name)) ===
       JSON.stringify(["BEGIN","SLIDER_MOVE_RELEASE","ARROW_MOVE_RELEASE","QUESTION_ANSWER","MENU_BUTTON","SKIP_BUTTON","DISMISS_MENU_BUTTON","RESET_BTN_PRESS","SUCCEED","FAIL","COMPLETE"]),
       "event names preserved from the simplelog era (CUSTOM resolved to its real name)");
-check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
 check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
-check(events.every(e => "game_segment" in e), "game_segment carries the level");
+check(events.every(e => "game_segment" in e), "game_segment is present on every event");
 check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
+
+// --- each event's ACTUAL code, paired by position AND name -----------------
+// `typeof event_id === "number"` only catches an undefined OGDEvents path. Both
+// this test and src/utils/ogdlog.entry.js read the SAME WavesEvents map, so a
+// wrong-but-valid mapping would satisfy a type check in both places and ship
+// silently. Naming the expected enum path per event breaks that agreement: the
+// test now states what each event MUST be rather than echoing whatever the map
+// says. This matters most for Waves, where the legacy numeric event_custom code
+// (1, 2, 3, 5, 6, 7) is the only identifier the game sends -- resolveEvent()
+// has to land on the right row, and only an explicit expectation proves it did.
+// The name is asserted alongside the code so a reordering fails loudly instead
+// of quietly checking the wrong row.
+const EXPECTED_EVENTS = [
+    ["BEGIN",               OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel],
+    ["SLIDER_MOVE_RELEASE", OGDEvents.PlayerAction.Simulation.AdjustParameter],
+    ["ARROW_MOVE_RELEASE",  OGDEvents.PlayerAction.Simulation.AdjustParameter],
+    ["QUESTION_ANSWER",     OGDEvents.NarrativeCommunication.Dialog.SubmitResponse],
+    ["MENU_BUTTON",         OGDEvents.Meta.MenuApplicationNavigation.OpenMainMenu],
+    ["SKIP_BUTTON",         OGDEvents.NarrativeCommunication.Tutorialization.SkipTutorial],
+    ["DISMISS_MENU_BUTTON", OGDEvents.Meta.MenuApplicationNavigation.CloseMainMenu],
+    ["RESET_BTN_PRESS",     OGDEvents.PlayerAction.UniversalPlayerActions.CancelSubmission],
+    ["SUCCEED",             OGDEvents.PlayerAction.UniversalPlayerActions.SubmitResponse],
+    ["FAIL",                OGDEvents.PlayerAction.UniversalPlayerActions.SubmitResponse],
+    ["COMPLETE",            OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel],
+];
+check(events.length === EXPECTED_EVENTS.length,
+      "the batch holds exactly the " + EXPECTED_EVENTS.length + " events asserted below");
+EXPECTED_EVENTS.forEach(([name, id], i) => {
+    const e = events[i] || {};
+    check(e.event_name === name && e.event_id === id,
+          "events[" + i + "] is " + name + " carrying event_id " + id +
+          " (got " + e.event_name + "/" + e.event_id + ")");
+});
+
+// Two deliberate code sharings in this game, asserted so nobody "fixes" them
+// into distinct codes: the slider and arrow are both parameter adjustments, and
+// SUCCEED/FAIL are both a submitted response. event_name separates each pair.
+check(events[1].event_id === events[2].event_id && events[1].event_name !== events[2].event_name,
+      "SLIDER_MOVE_RELEASE and ARROW_MOVE_RELEASE share AdjustParameter but keep distinct names");
+
+// --- literal pins: catch a silent upstream RENUMBERING ---------------------
+// Every assertion above is expressed in enum paths, so it follows the package
+// wherever it goes -- if opengamedata-log-js renumbered AdjustParameter, the
+// game and this test would move together and nothing would fail, while every
+// already-collected row in the database kept the old code. These literals are
+// the only check that can see that happen. There is no documented code table in
+// this repo's README.md to assert against, so the literal lives here with the
+// enum it must equal named beside it.
+// Verified against opengamedata-log-js 3.0.0-rc1 (package.json dependency).
+check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100,
+      "package code pin: Segmentation.ExclusiveTopologicalSegments.StartSegmentLevel === 3100");
+check(OGDEvents.Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101,
+      "package code pin: Segmentation.ExclusiveTopologicalSegments.EndSegmentLevel === 3101");
+check(OGDEvents.PlayerAction.Simulation.AdjustParameter === 4603,
+      "package code pin: PlayerAction.Simulation.AdjustParameter === 4603");
+check(OGDEvents.PlayerAction.UniversalPlayerActions.SubmitResponse === 4000,
+      "package code pin: PlayerAction.UniversalPlayerActions.SubmitResponse === 4000");
+check(OGDEvents.PlayerAction.UniversalPlayerActions.CancelSubmission === 4001,
+      "package code pin: PlayerAction.UniversalPlayerActions.CancelSubmission === 4001");
+check(OGDEvents.NarrativeCommunication.Dialog.SubmitResponse === 2118,
+      "package code pin: NarrativeCommunication.Dialog.SubmitResponse === 2118");
+check(OGDEvents.NarrativeCommunication.Tutorialization.SkipTutorial === 2214,
+      "package code pin: NarrativeCommunication.Tutorialization.SkipTutorial === 2214");
+check(OGDEvents.Meta.MenuApplicationNavigation.OpenMainMenu === 1200,
+      "package code pin: Meta.MenuApplicationNavigation.OpenMainMenu === 1200");
+check(OGDEvents.Meta.MenuApplicationNavigation.CloseMainMenu === 1201,
+      "package code pin: Meta.MenuApplicationNavigation.CloseMainMenu === 1201");
 
 // The package serialises event_data to a JSON string on the wire, so parse it
 // back before inspecting the payload.
 const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
 check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data into game_segment");
 check(JSON.parse(dataOf(events[1]).event_data_complex).amplitude_left === 3,
       "original event_data_complex payload preserved verbatim");
 check(events.length === 11, "all eleven events in the batch");
 check(events[8].event_id === events[9].event_id,
       "SUCCEED and FAIL share SubmitResponse but keep distinct names");
+
+// --- payload VALUES, not just presence -------------------------------------
+// Every log() call above passed level: 2, and the adapter must move it into the
+// game segment rather than drop it. Asserting the VALUE (not just the key)
+// proves the level the game set is the level that reaches the wire.
+check(events.every(e => segOf(e).level === 2),
+      "game_segment carries level 2 -- the level every log() call above set");
+
+// The game's own payload must round-trip untouched through resolveEvent() and
+// the event_data passthrough. These assert the exact values this test supplied.
+check(JSON.parse(dataOf(events[0]).event_data_complex)["0"] === true,
+      "BEGIN event_data round-trips its {0: true} payload");
+const slider = JSON.parse(dataOf(events[1]).event_data_complex);
+check(slider.amplitude_left === 3 && slider.wavelength_left === 7,
+      "SLIDER_MOVE_RELEASE event_data round-trips amplitude_left=3, wavelength_left=7");
+check(JSON.parse(dataOf(events[2]).event_data_complex).offset_left === 1.5,
+      "ARROW_MOVE_RELEASE event_data round-trips offset_left=1.5");
+const wq = JSON.parse(dataOf(events[3]).event_data_complex);
+check(wq.question === 1 && wq.answer === "c",
+      "QUESTION_ANSWER event_data round-trips question=1, answer=\"c\"");
+check(JSON.parse(dataOf(events[7]).event_data_complex).amplitude_left === 1,
+      "RESET_BTN_PRESS event_data round-trips amplitude_left=1");
+check(JSON.parse(dataOf(events[10]).event_data_complex).amplitude_left === 2,
+      "COMPLETE event_data round-trips amplitude_left=2");
 
 // Endpoint must be whatever the module ships with -- this port sets no override.
 check(url.origin + url.pathname === DEFAULT_ENDPOINT,
